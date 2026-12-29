@@ -1,3 +1,40 @@
+"""labcheck 的命令行入口：python -m labcheck <子命令> [参数]。
+
+模块职责
+--------
+这个文件负责三件事：
+1. 用 argparse 声明 labcheck 的 --version、--help、doctor、export 接口；
+2. 根据用户选中的子命令调用对应的执行函数；
+3. 把执行函数的布尔结果变成进程退出码：成功 0，失败 1。
+具体官方 CLI 通信在 eda_cli.py；官方只读取数、验证与保存文件在 exporter.py。
+
+当前支持的调用
+--------------
+python -m labcheck --version
+    只打印固定版本 "labcheck 0.1.0" 并退出 0。
+python -m labcheck doctor
+    调用 run_doctor() 检查 Python、lceda-pro 及与 EDA 的连接等；不读工程。
+python -m labcheck export --out <目录>
+    调用 run_export(output_dir)，经官方只读 API 导出当前已打开工程的
+    原始网表 netlist.net、BOM（bom.csv）和来源清单 export.json。
+
+执行顺序
+--------
+import 标准库 → 构建 parser → 注册选项/子命令 → 文件末尾 parser.parse_args()
+→ if/elif 按 args.command 分派 → run_doctor/run_export → sys.exit。
+导入本模块本身不会自动执行检查；参数解析在文件末尾显式发生。
+
+后续如何扩展
+------------
+- 要新增子命令：先在这里注册 subparser 和它自己的选项，再实现/导入
+  对应执行函数；执行函数通常返回 bool，由文件末尾映射退出码。
+- 要让 export 接收更多选项：在 export_parser.add_argument(...) 声明，
+  解析后通过 args.xxx 传给 run_export，并更新其参数/提示/测试。
+- 保持职责边界：命令行层只解析/分派和打印用户提示；不要把协议细节、
+  base64 解码、文件写入或规则判定塞回本文件的 run_export。
+- 修改 __version__ 时同步 parser 的 version 字符串与 README。
+"""
+
 import argparse
 import sys #取得解释器版本
 import shutil #shutil.which() 会按照系统的 PATH 查找可执行程序。
@@ -40,6 +77,18 @@ subparsers = parser.add_subparsers(dest="command")
 # 这里只是声明子命令，不会立刻调用 run_doctor()。
 # 实际分派在文件末尾：args.command == "doctor" 时才调用自检函数。
 doctor_parser = subparsers.add_parser("doctor", help="检查本地运行环境")
+
+# 注册 export 子命令：从当前打开的 EDA 工程只读导出原始网表和 BOM。
+# --out 指定保存目录；它是必填项，避免用户不知道文件被写到了哪里。
+# required=True：不写 --out 时 argparse 在真正执行前报错并退出 2。
+# 这里 --out 是单次命令选项，不是全局配置；相对路径由 save_export
+# 按运行命令时的当前目录解析，目录不存在时会自动创建。
+export_parser = subparsers.add_parser(
+    "export", help="导出当前 EDA 工程的网表和 BOM"
+)
+export_parser.add_argument(
+    "--out", required=True, help="保存原始网表、BOM 和导出记录的目录"
+)
 
 
 def run_doctor():
@@ -185,8 +234,97 @@ def run_doctor():
         all_passed = False
     return all_passed
 
+
+def run_export(output_dir):
+    """执行 export 子命令：只读导出当前工程，并保存原始文件与来源记录。
+
+    参数：
+        output_dir: 来自 argparse 的 args.out，通常是字符串形式的目录路径；
+            表示把导出文件写到哪里，可为相对路径；由 exporter.save_export
+            统一转成 Path、递归创建目录，并在成功返回中给出解析后的绝对路径。
+
+    返回：
+        bool。取数和保存全部成功返回 True（入口映射为退出码 0）；
+        发生预期的 EdaCliError 时打印 FAIL 并返回 False（入口映射为退出码 1）。
+
+    异常处理：
+        只捕获 EdaCliError。它覆盖没有/多个用户会话、官方 CLI 找不到、
+        超时、官方返回异常、脚本内 error、base64/大小校验失败、输出目录或
+        文件写入 OSError 等可解释的失败。程序自身如 TypeError/NameError
+        不应被伪装为环境失败，会继续抛出供开发时修复。
+
+    执行逻辑：
+        1. 延迟导入：只有运行 export 时才加载 exporter 及其依赖的 eda_cli；
+           doctor 子命令不需要这些模块，导入或测试 doctor 时不受影响。
+           同时复用 exporter 导出的 EdaCliError，确保捕获的是同一异常类。
+        2. 调用 export_current_project()：通过官方 CLI 获取当前唯一用户会话
+           的原始网表/BOM，校验并解码为内存 bytes，尚未写磁盘。
+        3. 调用 save_export(result, output_dir)：写 netlist.net、bom.csv 和
+           export.json；只要这部分成功，saved 里就有三个绝对路径与 manifest。
+        4. 上述两步任一抛 EdaCliError 都在 except 中转成一行“FAIL: ...”，
+           返回 False；不会打印 PASS，也不会由本函数直接 sys.exit。
+        5. 成功时为透明日志打印：会话标题、网表字节数+SHA-256、BOM 字节数+
+           SHA-256、保存目录、三个文件名。SHA-256 来自校验过的原始 bytes，
+           可用于复核传输完整性。最后返回 True。
+
+    输出与副作用：
+        终端只输出上述 PASS/INFO（失败只输出 FAIL）；成功会创建 output_dir
+        并写入三份文件，重复运行会覆盖同名文件。不自动提交 Git、不上传网络，
+        也不生成最终规则反馈/班级汇总 Excel。
+
+    后续修改：
+        - 要新增导出参数（例如显式会话/格式/是否覆盖）：先在 export_parser
+          添加选项，修改本函数签名接收必要的普通值或整个 args 命名空间，
+          再在末尾分派处传参；保持“取数→保存→全部成功才打印 PASS”。
+        - 要改变输出文件名/格式：在 exporter.py 修改常量与保存/清单逻辑，
+          同时更新这里 INFO 行的文件名；不要让终端提示和实际文件不一致。
+        - 要输出更友好错误或日志：保持 FAIL 前缀和布尔返回约定；若要换
+          退出码，需同步入口 sys.exit 及测试/README。
+        - 不要在 run_export 中重复取数、解码或写文件逻辑；它只负责把两个
+          exporter 步骤串起来并报告结果，方便以后单独测试各层。
+    """
+    # 延迟导入：仅在真正使用 export 时才加载取数模块，doctor 不依赖这部分逻辑。
+    # 同时导入 EdaCliError，下面只捕获这一个业务异常类。
+    from labcheck.exporter import EdaCliError, export_current_project, save_export
+
+    # 把“取数并校验”与“保存并写清单”放在同一个 try 中：任何一步抛
+    # EdaCliError 都走统一失败分支；不要在这里吞掉其他程序错误。
+    try:
+        # 第 1 步：只读取数到内存，不会修改或保存 EDA 工程。
+        result = export_current_project()
+        # 第 2 步：原样写原始 bytes 和 export.json 清单；成功后 saved 有绝对路径。
+        saved = save_export(result, output_dir)
+    except EdaCliError as error:
+        # 可解释的环境/协议/IO失败：打印一行失败原因并返回 False；
+        # 入口据此返回退出码 1。如果取数已失败，save_export 不会被调用。
+        print(f"FAIL: {error}")
+        return False
+
+    # 只有前两步都成功才到这里：逐项打印可复核摘要。
+    # 标题来自官方会话；网表/BOM 字节数与 SHA-256 是对应原始文件的信息。
+    print(f"PASS: 已从官方会话导出：{result['session']['title']}")
+    print(
+        f"PASS: 网表 {result['netlist']['bytes']} 字节，"
+        f"sha256={result['netlist']['sha256']}"
+    )
+    print(
+        f"PASS: BOM {result['bom']['bytes']} 字节，"
+        f"sha256={result['bom']['sha256']}"
+    )
+    # saved 中的目录是 resolve 后的绝对路径；提示固定文件名，与 exporter 一致。
+    print(f"INFO: 已保存到 {saved['outputDir']}")
+    print(f"INFO: 保存的文件：netlist.net、bom.csv、export.json")
+    # 返回 True 由文件末尾入口转换为退出码 0。
+    return True
+
+
 #真正开始读取命令行参数。比如你运行：
 args = parser.parse_args()
 if args.command == "doctor":
     passed = run_doctor()
     sys.exit(0 if passed else 1)
+elif args.command == "export":
+    # args.out 是 export_parser 定义的 --out 值；run_export 返回 True/False，
+    # 这里负责将布尔结果映射为进程退出码 0/1，方便脚本/测试判断是否成功。
+    exported = run_export(args.out)
+    sys.exit(0 if exported else 1)
