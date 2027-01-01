@@ -5,12 +5,13 @@
     规则工作簿（先完整读取、校验）
       → export_project_snapshot（官方 CLI 从磁盘快照只读导出到临时目录）
       → inspect_saved_export（核对字节哈希、解析并交叉核查）
-      → evaluate_rules（每条 component_required 规则独立判定）
+      → evaluate_rules（每条 component_required / pin_on_net 规则独立判定）
       → 终端逐条结果 + --out 目录下的 check.json
 
-只有 ``component_required`` 已经实现；本命令不生成最终 feedback.xlsx 或
-class.xlsx，也不自动分发。检查执行完成就会生成报告，无论结论是 PASS、
-FAIL 还是 UNVERIFIABLE；后两种是待继续核验的业务结果，不是程序错误。
+目前实现了 ``component_required`` 与 ``pin_on_net``；本命令不生成最终
+feedback.xlsx 或 class.xlsx，也不自动分发。检查执行完成就会生成报告，
+无论结论是 PASS、FAIL 还是 UNVERIFIABLE；后两种是待继续核验的业务
+结果，不是程序错误。
 """
 
 from __future__ import annotations
@@ -28,11 +29,12 @@ from labcheck.project_export import export_project_snapshot
 from labcheck.rulebook import SHEET_NAME, RulebookError, load_rulebook
 from labcheck.rules import (
     RULE_TYPE_COMPONENT_REQUIRED,
+    RULE_TYPE_PIN_ON_NET,
     RuleConfigError,
     STATUS_FAIL,
     STATUS_PASS,
     STATUS_UNVERIFIABLE,
-    evaluate_component_required,
+    evaluate_rule,
 )
 
 
@@ -49,13 +51,13 @@ def evaluate_rules(model: dict, rules: Sequence[Mapping[str, object]]) -> list[d
     results: list[dict] = []
     for rule in rules:
         rule_type = rule.get("type") if isinstance(rule, Mapping) else None
-        if rule_type != RULE_TYPE_COMPONENT_REQUIRED:
+        if rule_type not in (RULE_TYPE_COMPONENT_REQUIRED, RULE_TYPE_PIN_ON_NET):
             rule_id = rule.get("id") if isinstance(rule, Mapping) else None
             raise RuleConfigError(
                 f"规则 {rule_id!r} 的类型 {rule_type!r} 暂不支持；"
-                f"当前只支持 {RULE_TYPE_COMPONENT_REQUIRED}"
+                f"当前支持 {RULE_TYPE_COMPONENT_REQUIRED}、{RULE_TYPE_PIN_ON_NET}"
             )
-        results.append(evaluate_component_required(model, rule))
+        results.append(evaluate_rule(model, rule))
     return results
 
 
