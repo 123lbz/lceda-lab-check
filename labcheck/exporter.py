@@ -577,7 +577,7 @@ def save_export(
         # files：每份原始文件的保存名、官方报告名、字节数、SHA-256。
         manifest = {
             "schemaVersion": 1,
-            "exportedAt": datetime.当前(timezone.utc)
+            "exportedAt": datetime.now(timezone.utc)
             .isoformat(timespec="seconds")
             .replace("+00:00", "Z"),
             "session": export_result["session"],
