@@ -3,9 +3,12 @@
 一、这个模块在整个工具中的位置
 ------------------------------
 最终流程是：取数 → 解析 → 自动规则三态判断 + 人工复核 → Excel 报告。
-本模块只负责第一步“取数”，输入是当前在嘉立创 EDA 专业版界面中已经
-打开并保存的工程（例如一个真实的 .eprj3 工程），输出是官方制造数据 API
-返回的两份原始文件字节，以及说明它们来源的 export.json。
+本模块负责“已经确定一个官方会话之后”的取数、原始字节校验和保存清单。
+它有两种上游入口：
+· 旧兼容/调试模式 export_current_project：读取当前唯一已打开的 GUI 会话；
+· 磁盘路径模式 project_export.export_project_snapshot：复制 .eprj3 工程到
+  临时快照，在独立官方后台会话里取数，再调用本模块的 export_from_session。
+两条路径都输出官方制造数据 API 返回的两份原始字节以及来源 export.json。
 
 本模块不负责：解析 Protel2 网表或 UTF-16LE BOM、判断任何规则 PASS/FAIL、
 读取规则 Excel、生成 feedback.xlsx/class.xlsx/report.json，也不修改或保存
@@ -84,7 +87,9 @@ save_export 额外返回：
   固定文件名并写清单；同步更新内存结构和测试。不要改动或保存工程。
 - 想支持多个 EDA 会话或指定工程：先在上层明确 --session 等接口，再扩展
   _choose_user_session；不要静默取第一个，否则可能导出错工程。当前版本
-  只从当前打开的一个用户工程取数，不支持传 .eprj3 路径直接后台读取。
+  legacy export_current_project 仍只从当前唯一 GUI 会话取数；按 .eprj3
+  路径只读导出的功能由独立模块 project_export 提供，二者共用本文件的
+  export_from_session，不要为了路径模式让 _choose_user_session 猜会话。
 - 想避免覆盖已有输出：当前 export 有意允许重复运行覆盖同目录同名输出，
   方便迭代；若改为拒绝覆盖或写临时文件后整体替换，只需在 save_export
   中改存储策略，不要改取数返回值结构。
@@ -364,6 +369,71 @@ def _decode_official_file(
     }
 
 
+def export_from_session(
+    session_id: str,
+    session_title: str = "",
+    timeout_ms: int = 30000,
+) -> dict[str, object]:
+    """从指定的官方会话只读取回网表与 BOM，并把校验后的原始字节留在内存。
+
+    用途与边界
+    ----------
+    本函数只负责“已经有一个确定的会话编号”之后的取数：执行只读导出
+    脚本、检查脚本业务错误、解码并校验两份文件。它不会选择、创建或关闭
+    会话，也不写磁盘。旧的“当前唯一 GUI 会话”模式与新的“磁盘快照
+    隔离会话”模式共用本函数，避免两条路径对同一份官方数据使用不同校验。
+
+    参数：
+        session_id: 调用方已经确认存活且属于本次取数的官方会话编号。
+            本函数直接传给 invoke，不会回退到其他会话。
+        session_title: 写入结果清单的会话标题。GUI 模式传官方 title；
+            后台隔离会话没有标题时可传空字符串。只用于记录，不参与判定。
+        timeout_ms: 官方导出脚本的毫秒预算，默认 30000；由 invoke 校验
+            范围，并额外留出 5 秒让官方先返回自己的超时错误。
+
+    返回：
+        {"session": {"sessionId": session_id, "title": session_title},
+         "netlist": _decode_official_file(...),
+         "bom": _decode_official_file(...)}
+        两份文件字段均含 data(bytes)、bytes、sha256、officialName。
+
+    可能抛出：
+        EdaCliError: invoke 通信失败、value 不是对象、脚本返回 error、
+            任一份文件缺失/为空/base64 或大小校验失败。
+        任一检查失败都向上抛，不返回只有网表或只有 BOM 的半成品。
+
+    执行流程：
+        1. 把共享的只读 _EXPORT_SOURCE 交给 invoke 在指定会话执行；
+        2. 外层 ok=True 只代表脚本执行完毕，因此继续检查 value：
+           必须是 dict，且 value.get("error") 必须不存在；
+        3. 若脚本返回错误，把连续空白折成单行并截到 500 字，抛业务错误；
+        4. 用 _decode_official_file 分别严格校验网表与 BOM；
+        5. 只有两份都通过才组装返回；不修改工程，不自行重试。
+    """
+    # 第 1 步：通过通信层在指定会话执行官方只读制造数据 API。
+    value = invoke(session_id, _EXPORT_SOURCE, timeout_ms=timeout_ms)
+    # 第 2 步：官方外层成功不等于业务成功，先检查返回对象与脚本 error。
+    if not isinstance(value, dict):
+        raise EdaCliError(
+            f"官方导出脚本应返回对象，实际得到 {type(value).__name__}。"
+        )
+    if value.get("error"):
+        detail = " ".join(str(value["error"]).split())
+        raise EdaCliError(f"官方导出脚本执行失败：{detail[:500]}")
+
+    # 第 3 步：两份文件都必须完整解码；缺一份也整体失败。
+    netlist = _decode_official_file("网表", value.get("netlist"))
+    bom = _decode_official_file("BOM", value.get("bom"))
+    return {
+        "session": {
+            "sessionId": session_id,
+            "title": str(session_title),
+        },
+        "netlist": netlist,
+        "bom": bom,
+    }
+
+
 def export_current_project(timeout_ms: int = 30000) -> dict[str, object]:
     """从当前唯一存活的用户会话导出网表与 BOM，结果只留在内存中。
 
@@ -414,33 +484,14 @@ def export_current_project(timeout_ms: int = 30000) -> dict[str, object]:
     session_id = session["sessionId"]
     assert isinstance(session_id, str)  # _choose_user_session 已检查；供类型检查器收窄
 
-    # 第 4 步：通过通信层在目标会话中执行导出脚本。注意外层成功只说明
-    # invoke 完成，下面仍必须检查 value 的业务结构。
-    value = invoke(session_id, _EXPORT_SOURCE, timeout_ms=timeout_ms)
-    # 第 5 步：value 必须是对象。若 JS 走到 catch 会返回 {"error": ...}，
-    # 这里把错误压成单行（把所有空白折叠）并截到 500 字符，抛给上层。
-    if not isinstance(value, dict):
-        raise EdaCliError(
-            f"官方导出脚本应返回对象，实际得到 {type(value).__name__}。"
-        )
-    if value.get("error"):
-        detail = " ".join(str(value["error"]).split())
-        raise EdaCliError(f"官方导出脚本执行失败：{detail[:500]}")
-
-    # 第 6 步：先校验并解码网表，再校验并解码 BOM；两者都不可省略。
-    # 任何一步抛错都会直接向上传播，最终由 run_export 打印 FAIL、退出 1。
-    netlist = _decode_official_file("网表", value.get("netlist"))
-    bom = _decode_official_file("BOM", value.get("bom"))
-    # 第 7 步：只返回已验证的内存结果。title 不是字符串时用空串，
-    # sessionId 保留给 export.json 记录，data 是 bytes 暂不落盘。
-    return {
-        "session": {
-            "sessionId": session_id,
-            "title": str(session.get("title") or ""),
-        },
-        "netlist": netlist,
-        "bom": bom,
-    }
+    # 第 4 步：具体的官方调用、value.error 检查和两份文件校验统一放在
+    # export_from_session；这里只负责把已经选定的会话与官方标题传进去。
+    # 该函数的全部校验仍会向上抛出 EdaCliError，legacy 行为与报错保持不变。
+    return export_from_session(
+        session_id,
+        str(session.get("title") or ""),
+        timeout_ms=timeout_ms,
+    )
 
 
 def save_export(
@@ -484,7 +535,9 @@ def save_export(
         3. 组装 manifest：schemaVersion=1；exportedAt 为当前 UTC 时间，
            ISO8601 秒精度并以 Z 结尾；session 记录会话 ID/标题；api 记录
            使用过的官方 API 名称和传给 JS 的格式标识；files 分网表/BOM
-           记录保存名、官方文件名、字节数与 sha256。
+           记录保存名、官方文件名、字节数与 sha256。若磁盘快照导出在
+           export_result 中提供 source 字典，也原样写入 source，便于追溯
+           原始工程路径与隔离会话模式；旧 GUI 模式不提供时不写该可选键。
         4. json.dumps(... ensure_ascii=False, indent=2) 加换行后以文本写入
            export.json（encoding="utf-8", newline 使用 LF）。
         5. OSError 统一包装为 EdaCliError 向上传播。
@@ -524,7 +577,7 @@ def save_export(
         # files：每份原始文件的保存名、官方报告名、字节数、SHA-256。
         manifest = {
             "schemaVersion": 1,
-            "exportedAt": datetime.now(timezone.utc)
+            "exportedAt": datetime.当前(timezone.utc)
             .isoformat(timespec="seconds")
             .replace("+00:00", "Z"),
             "session": export_result["session"],
@@ -549,6 +602,11 @@ def save_export(
                 },
             },
         }
+        # 磁盘快照模式可附带原始工程来源；旧 GUI 模式没有这个可选键时，
+        # 清单保持原结构，保证已有调用方和测试不受影响。
+        source = export_result.get("source")
+        if isinstance(source, dict):
+            manifest["source"] = source
         # 第 4 步：ensure_ascii=False 保留中文可直接阅读；indent=2 便于人工
         # 查看和版本差异；末尾显式加换行，newline 参数保证 Windows 上也写 LF。
         manifest_path.write_text(
