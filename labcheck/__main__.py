@@ -118,6 +118,28 @@ inspect_parser.add_argument(
     help="可选：把完整的工程模型 JSON 保存到这个文件路径（已存在则覆盖）",
 )
 
+# 注册 check 子命令：先读规则表，再由官方 CLI 从磁盘工程取数并逐条判定。
+# 三个路径都必填，避免从当前 GUI 猜工程或不知道输出写到了哪里。
+check_parser = subparsers.add_parser(
+    "check",
+    help="读取 Excel 规则工作簿，只读核验 .eprj3 并输出每条规则的证据化结果",
+)
+check_parser.add_argument(
+    "--workbook",
+    required=True,
+    help="规则工作簿 .xlsx（读取名为“自动规则”的工作表）",
+)
+check_parser.add_argument(
+    "--project",
+    required=True,
+    help="要只读检查的 .eprj3 入口文件或包含唯一入口的文件夹",
+)
+check_parser.add_argument(
+    "--out",
+    required=True,
+    help="保存 check.json 结构化检查结果的目录（不存在时创建）",
+)
+
 
 def run_doctor():
     """检查 labcheck 运行所需的本地环境，并逐项输出检查结果。
@@ -378,6 +400,18 @@ def run_inspect(project_path, output_path=None):
     return inspect_project(project_path, output_path)
 
 
+def run_check(workbook_path, project_path, output_dir):
+    """运行 check：延迟导入并原样转发三个路径，保留布尔返回约定。
+
+    本小步只支持 component_required；规则配置错误和运行错误在 check_cmd
+    内转成可读 FAIL；规则本身的 FAIL/UNVERIFIABLE 是正常报告内容，不使
+    命令返回 False。入口再按 True/False 映射退出码 0/1。
+    """
+    from labcheck.check_cmd import run_check as check_project
+
+    return check_project(workbook_path, project_path, output_dir)
+
+
 #真正开始读取命令行参数。比如你运行：
 args = parser.parse_args()
 if args.command == "doctor":
@@ -394,3 +428,8 @@ elif args.command == "inspect":
     # 成功返回 True（退出码 0）；取数/解析/建模/保存任一步可解释失败为 1。
     inspected = run_inspect(args.project, args.output)
     sys.exit(0 if inspected else 1)
+elif args.command == "check":
+    # 成功生成报告返回 True（退出码 0），即使报告里含 FAIL/UNVERIFIABLE。
+    # 工作簿/工程/依赖/写入等流程错误才返回 False（退出码 1）。
+    checked = run_check(args.workbook, args.project, args.out)
+    sys.exit(0 if checked else 1)
