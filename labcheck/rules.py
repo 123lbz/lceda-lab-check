@@ -73,7 +73,7 @@ class RuleConfigError(ValueError):
     """规则配置本身不合法；不是对学生工程的 PASS/FAIL 判定。"""
 
 
-def _validate_component_required_rule(rule: Mapping[str, object]) -> dict[str, str]:
+def validate_component_required_rule(rule: Mapping[str, object]) -> dict[str, str]:
     """检查规则字段并返回只含合法字段的新字典，不修改调用方的规则。"""
     if not isinstance(rule, Mapping):
         raise RuleConfigError("规则必须是字典")
@@ -236,7 +236,7 @@ def evaluate_component_required(model: dict, rule: Mapping[str, object]) -> dict
     规则配置非法时抛 :class:`RuleConfigError`；不会把错误配置当成学生的
     FAIL，也不会把无法核验误写为 PASS。
     """
-    normalized = _validate_component_required_rule(rule)
+    normalized = validate_component_required_rule(rule)
     target = normalized["designator"]
     components = model.get("components", [])
 
@@ -442,5 +442,6 @@ __all__ = [
     "STATUS_FAIL",
     "STATUS_UNVERIFIABLE",
     "RULE_TYPE_COMPONENT_REQUIRED",
+    "validate_component_required_rule",
     "evaluate_component_required",
 ]
