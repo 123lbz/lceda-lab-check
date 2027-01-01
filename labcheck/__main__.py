@@ -101,6 +101,23 @@ export_parser.add_argument(
     ),
 )
 
+# 注册 inspect 子命令：它比 export 多走“解析与建模”一步，仍不判规则。
+# --project 必填，避免 inspect 在“检查已有输出”与“检查实时工程”之间猜。
+# --output 可选：不给时只在终端显示摘要，给了才额外保存完整 JSON 模型。
+inspect_parser = subparsers.add_parser(
+    "inspect",
+    help="只读解析 .eprj3 工程，输出器件/网络/BOM 组成的结构化模型摘要",
+)
+inspect_parser.add_argument(
+    "--project",
+    required=True,
+    help="要只读检查的 .eprj3 入口文件或包含唯一入口的文件夹",
+)
+inspect_parser.add_argument(
+    "--output",
+    help="可选：把完整的工程模型 JSON 保存到这个文件路径（已存在则覆盖）",
+)
+
 
 def run_doctor():
     """检查 labcheck 运行所需的本地环境，并逐项输出检查结果。
@@ -348,6 +365,19 @@ def run_export(output_dir, project_path=None):
     return True
 
 
+def run_inspect(project_path, output_path=None):
+    """运行 inspect：把参数原样交给 inspect_cmd，并保留其布尔返回约定。
+
+    这里只延迟导入和转发，不重复实现导出、解析或建模逻辑。参数来自
+    argparse 的普通字符串：project_path 对应必填 --project，output_path
+    对应可选 --output（未给时为 None）。预期失败已在 inspect_cmd 内转成
+    终端 FAIL 和 False，入口再映射成退出码 1；编程错误不会被吞掉。
+    """
+    from labcheck.inspect_cmd import run_inspect as inspect_project
+
+    return inspect_project(project_path, output_path)
+
+
 #真正开始读取命令行参数。比如你运行：
 args = parser.parse_args()
 if args.command == "doctor":
@@ -359,3 +389,8 @@ elif args.command == "export":
     # args.project 为 None 时保持旧行为；非 None 时走磁盘快照隔离导出。
     exported = run_export(args.out, args.project)
     sys.exit(0 if exported else 1)
+elif args.command == "inspect":
+    # inspect 只从 --project 指定的磁盘工程快照取数，不读取当前 GUI。
+    # 成功返回 True（退出码 0）；取数/解析/建模/保存任一步可解释失败为 1。
+    inspected = run_inspect(args.project, args.output)
+    sys.exit(0 if inspected else 1)
