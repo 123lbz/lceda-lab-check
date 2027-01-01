@@ -403,9 +403,9 @@ def run_inspect(project_path, output_path=None):
 def run_check(workbook_path, project_path, output_dir):
     """运行 check：延迟导入并原样转发三个路径，保留布尔返回约定。
 
-    本小步只支持 component_required；规则配置错误和运行错误在 check_cmd
-    内转成可读 FAIL；规则本身的 FAIL/UNVERIFIABLE 是正常报告内容，不使
-    命令返回 False。入口再按 True/False 映射退出码 0/1。
+    工作簿可使用 component_required 和 pin_on_net；规则配置错误和运行
+    错误在 check_cmd 内转成可读 FAIL；规则本身的 FAIL/UNVERIFIABLE 是
+    正常报告内容，不使命令返回 False。入口再按 True/False 映射退出码 0/1。
     """
     from labcheck.check_cmd import run_check as check_project
 
